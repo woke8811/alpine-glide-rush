@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alpine Glide Rush</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b2239;height:100%;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100%}
+  canvas{background:#87b7dd;box-shadow:0 0 40px rgba(0,0,0,.45);max-width:100vw;max-height:100vh}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="960" height="600"></canvas></div>
+<script>
+'use strict';
+/* Alpine Glide Rush
+   An engineless glider over layered snow ridges. Ride the white thermal
+   columns to stay airborne, thread five red ridge gates, then settle onto
+   the summit pad. Keyboard and mouse, no network, one file. */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+const DEMO = params.get('demo') === '1';
+
+/* ---------- world layout ---------- */
+const COURSE = 2600;                 // metres of course, start to pad
+const GATES = [                      // z, centre x, centre altitude, half width
+  { z: 420,  x: -14, alt: 150, hw: 22 },
+  { z: 820,  x:  18, alt: 138, hw: 19 },
+  { z: 1220, x: -22, alt: 128, hw: 16 },
+  { z: 1620, x:  12, alt: 118, hw: 14 },
+  { z: 2020, x:   0, alt: 112, hw: 12 }
+];
+const THERMALS = [                   // z, x, radius, lift
+  { z: 300,  x: -8,  r: 30, lift: 9 },
+  { z: 700,  x: 22,  r: 26, lift: 10 },
+  { z: 1100, x: -26, r: 22, lift: 11 },
+  { z: 1500, x: 16,  r: 19, lift: 12 },
+  { z: 1900, x: -4,  r: 16, lift: 13 },
+  { z: 2280, x: 0,   r: 15, lift: 8 }
+];
+const PAD = { z: 2480, x: 0, alt: 104, hw: 26 };
+
+function ridgeHeight(z, x) {
+  // Snow terrain rises toward the summit; side walls climb away from centre.
+  const base = 40 + (z / COURSE) * 58;
+  const wall = Math.pow(Math.abs(x) / 90, 2) * 55;
+  const ripple = Math.sin(z * 0.011 + x * 0.05) * 5 + Math.sin(z * 0.004) * 7;
+  return base + wall + ripple;
+}
+
+/* ---------- state ---------- */
+let mode = 'menu';                   // menu | flight | result
+let px, pz, alt, speed, vx, vy, bank, pitchVis;
+let score, combo, gatesHit, thermalPts, elapsed, message, msgT;
+let gateDone, finished, finalRank, landingPts;
+const keys = {};
+let mouseX = 0.5, mouseY = 0.5, mouseDown = false, mouseSeen = false;
+
+function reset() {
+  px = 0; pz = 0; alt = 168; speed = 34; vx = 0; vy = 0;
+  bank = 0; pitchVis = 0;
+  score = 0; combo = 1; gatesHit = 0; thermalPts = 0;
+  elapsed = 0; message = ''; msgT = 0;
+  gateDone = GATES.map(() => false);
+  finished = false; finalRank = ''; landingPts = 0;
+}
+reset();
+
+function startFlight() {
+  reset();
+  mode = 'flight';
+  say('Find the white thermal columns!');
+}
+function say(t) { message = t; msgT = 2.6; }
+
+/* ---------- audio: tiny procedural WebAudio ---------- */
+let AC = null;
+function beep(freq, dur, type, gain) {
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.06, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + dur);
+  } catch (e) { /* sound is optional */ }
+}
+
+/* ---------- input ---------- */
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === 'Enter' && mode !== 'flight') startFlight();
+  if ((e.key === 'r' || e.key === 'R')) startFlight();
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('mousemove', e => {
+  const r = cv.getBoundingClientRect();
+  mouseX = (e.clientX - r.left) / r.width;
+  mouseY = (e.clientY - r.top) / r.height;
+  mouseSeen = true;
+});
+cv.addEventListener('mousedown', () => {
+  mouseDown = true;
+  if (mode !== 'flight') startFlight();
+});
+addEventListener('mouseup', () => { mouseDown = false; });
+
+/* ---------- simulation ---------- */
+function step(dt) {
+  if (mode !== 'flight') return;
+  elapsed += dt;
+  if (msgT > 0) msgT -= dt;
+
+  // steering: keys first, mouse as an alternative stick
+  let rollIn = 0, pitchIn = 0;
+  if (keys['a'] || keys['arrowleft']) rollIn -= 1;
+  if (keys['d'] || keys['arrowright']) rollIn += 1;
+  if (keys['w'] || keys['arrowup']) pitchIn += 1;      // climb, trades speed
+  if (keys['s'] || keys['arrowdown']) pitchIn -= 1;    // dive, gains speed
+  if (mouseSeen && rollIn === 0 && pitchIn === 0) {
+    const dx = mouseX - 0.5, dy = 0.5 - mouseY;
+    if (Math.abs(dx) > 0.06) rollIn = Math.max(-1, Math.min(1, dx * 2.4));
+    if (Math.abs(dy) > 0.06) pitchIn = Math.max(-1, Math.min(1, dy * 2.4));
+  }
+  if (DEMO) { const a = autopilot(); rollIn = a[0]; pitchIn = a[1]; }
+
+  const brake = keys[' '] || mouseDown;
+  bank += (rollIn * 0.85 - bank) * Math.min(1, dt * 5);
+  pitchVis += (pitchIn - pitchVis) * Math.min(1, dt * 5);
+  vx = bank * 26;
+  px += vx * dt;
+  px = Math.max(-95, Math.min(95, px));
+
+  // energy: diving speeds up, climbing and braking slow down, drag settles
+  speed += (-pitchIn * 9 - (speed - 33) * 0.55 - (brake ? 13 : 0)) * dt;
+  speed = Math.max(13, Math.min(58, speed));
+
+  // sink grows when slow; a stall drops the nose hard
+  let sink = 2.6 + Math.max(0, 24 - speed) * 0.35;
+  if (speed < 17) sink += (17 - speed) * 1.4;
+  vy = pitchIn * 7.5 - sink;
+
+  // thermals: white columns of rising air
+  let inThermal = false;
+  for (const t of THERMALS) {
+    const dz = pz - t.z, dx = px - t.x;
+    if (Math.abs(dz) < t.r && Math.abs(dx) < t.r) {
+      const fall = 1 - Math.max(Math.abs(dz), Math.abs(dx)) / t.r;
+      vy += t.lift * fall;
+      inThermal = true;
+      if (thermalPts < 500) {
+        const gain = Math.min(500 - thermalPts, dt * 14 * fall);
+        thermalPts += gain; score += gain;
+      }
+    }
+  }
+  if (inThermal && Math.random() < dt * 2) beep(660 + Math.random() * 220, 0.12, 'sine', 0.02);
+
+  alt += vy * dt;
+  pz += speed * dt;
+
+  // gates
+  GATES.forEach((g, i) => {
+    if (!gateDone[i] && pz >= g.z) {
+      gateDone[i] = true;
+      const through = Math.abs(px - g.x) <= g.hw && Math.abs(alt - g.alt) <= 20;
+      if (through) {
+        gatesHit++;
+        const pts = Math.round(100 * combo);
+        score += pts;
+        say('Gate ' + (i + 1) + ' clear! +' + pts);
+        beep(880, 0.16, 'triangle', 0.07);
+        combo = Math.min(2.5, combo + 0.5);
+      } else {
+        say('Gate ' + (i + 1) + ' missed');
+        beep(220, 0.2, 'sawtooth', 0.04);
+        combo = 1;
+      }
+    }
+  });
+
+  // summit pad and terrain
+  const ground = ridgeHeight(pz, px);
+  if (pz >= PAD.z - 30 && pz <= PAD.z + 60 && Math.abs(px - PAD.x) <= PAD.hw && alt <= PAD.alt + 3) {
+    finish(true);
+  } else if (alt <= ground + 1.5) {
+    finish(false);
+  } else if (pz > COURSE + 160) {
+    finish(false);
+  }
+}
+
+function finish(landed) {
+  if (finished) return;
+  finished = true;
+  mode = 'result';
+  if (landed) {
+    const lateral = 1 - Math.abs(px - PAD.x) / PAD.hw;
+    const gentle = Math.max(0, 1 - Math.abs(vy) / 9);
+    landingPts = Math.round(200 + 120 * lateral + 80 * gentle);
+    score += landingPts;
+    beep(1046, 0.35, 'triangle', 0.08);
+  }
+  const timePts = Math.max(0, Math.round(160 - elapsed * 1.6));
+  score += timePts;
+  score = Math.round(score);
+  finalRank = score >= 1050 ? 'S' : score >= 850 ? 'A' : score >= 620 ? 'B'
+            : score >= 400 ? 'C' : 'D';
+  window.__result = { score, rank: finalRank, gatesHit, landed, elapsed };
+}
+
+function autopilot() {
+  // demo pilot: aim at the next gate, detour through thermals when low
+  let target = null;
+  for (let i = 0; i < GATES.length; i++) {
+    if (!gateDone[i]) { target = GATES[i]; break; }
+  }
+  if (!target) target = PAD;
+  let tx = target.x, tAlt = target.alt;
+  if (alt < target.alt - 6) {
+    for (const t of THERMALS) {
+      if (t.z > pz - 20 && t.z < target.z + 120) { tx = t.x; tAlt = alt + 30; break; }
+    }
+  }
+  const roll = Math.max(-1, Math.min(1, (tx - px) * 0.06));
+  const pitch = Math.max(-1, Math.min(1, (tAlt - alt) * 0.08));
+  return [roll, pitch];
+}
+/* ---------- rendering: chase view over snow ridges ---------- */
+const HORIZON = 218;
+function project(wx, walt, wz) {
+  // world -> screen, camera behind and above the glider
+  const dz = wz - pz;
+  if (dz < 4) return null;
+  const f = 620 / dz;
+  return {
+    x: W / 2 + (wx - px) * f * 3.1,
+    y: HORIZON + (alt + 14 - walt) * f * 2.6,
+    s: f
+  };
+}
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#2f6da8');
+  g.addColorStop(0.42, '#7db3dc');
+  g.addColorStop(0.62, '#c3dcee');
+  g.addColorStop(1, '#dfeaf2');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  // sun
+  ctx.fillStyle = 'rgba(255,244,200,0.95)';
+  ctx.beginPath(); ctx.arc(820, 74, 30, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,244,200,0.35)';
+  ctx.beginPath(); ctx.arc(820, 74, 52, 0, Math.PI * 2); ctx.fill();
+  // drifting cloud puffs, parallax with distance flown
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  for (let i = 0; i < 9; i++) {
+    const cx = ((i * 173 + 60 - pz * 0.12) % (W + 220) + W + 220) % (W + 220) - 110;
+    const cy = 46 + (i % 4) * 34;
+    cloud(cx, cy, 26 + (i % 3) * 10);
+  }
+}
+function cloud(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.9, y + 4, r * 0.72, 0, Math.PI * 2);
+  ctx.arc(x - r * 0.9, y + 5, r * 0.66, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawRidges() {
+  // far silhouettes first, then the flyable snowfield in strips
+  const layers = [
+    { off: 900, col: '#6f93b5', amp: 66 },
+    { off: 560, col: '#8aabc6', amp: 52 },
+    { off: 320, col: '#a9c3d8', amp: 40 }
+  ];
+  for (const L of layers) {
+    ctx.fillStyle = L.col;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let sx = 0; sx <= W; sx += 24) {
+      const wx = px + (sx - W / 2) * 0.55;
+      const h = ridgeHeight(pz + L.off, wx) - 40;
+      ctx.lineTo(sx, HORIZON + 26 - h * (L.amp / 60) + Math.sin(sx * 0.02 + L.off) * 5);
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath(); ctx.fill();
+    // snow caps sparkle line
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  // near snowfield: projected strips from far to near
+  for (let d = 620; d >= 30; d -= 26) {
+    const z = pz + d;
+    const shade = 206 - Math.floor(d / 620 * 30);
+    ctx.fillStyle = 'rgb(' + shade + ',' + (shade + 6) + ',' + (shade + 14) + ')';
+    ctx.beginPath();
+    let started = false;
+    for (let wx = -170; wx <= 170; wx += 17) {
+      const p = project(wx, ridgeHeight(z, wx), z);
+      if (!p) continue;
+      if (!started) { ctx.moveTo(p.x, p.y); started = true; }
+      else ctx.lineTo(p.x, p.y);
+    }
+    const p2 = project(170, ridgeHeight(z - 26, 170), z - 26);
+    const p1 = project(-170, ridgeHeight(z - 26, -170), z - 26);
+    if (p1 && p2) { ctx.lineTo(p2.x, p2.y); ctx.lineTo(p1.x, p1.y); }
+    ctx.closePath(); ctx.fill();
+  }
+  // pine specks on the lower slopes
+  ctx.fillStyle = '#3d6b57';
+  for (let i = 0; i < 46; i++) {
+    const z = pz + 60 + ((i * 137) % 520);
+    const x = ((i * 89) % 260) - 130;
+    if (Math.abs(x) < 34) continue;
+    const p = project(x, ridgeHeight(z, x), z);
+    if (!p) continue;
+    const s = Math.max(1.5, p.s * 7);
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - s * 2.2);
+    ctx.lineTo(p.x - s * 0.7, p.y);
+    ctx.lineTo(p.x + s * 0.7, p.y);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawThermals(tNow) {
+  for (const t of THERMALS) {
+    if (t.z < pz - 40 || t.z > pz + 700) continue;
+    const base = project(t.x, ridgeHeight(t.z, t.x), t.z);
+    const top = project(t.x, ridgeHeight(t.z, t.x) + 120, t.z);
+    if (!base || !top) continue;
+    const wdt = Math.max(6, t.r * base.s * 2.2);
+    const grad = ctx.createLinearGradient(0, top.y, 0, base.y);
+    grad.addColorStop(0, 'rgba(255,255,255,0)');
+    grad.addColorStop(1, 'rgba(255,255,255,0.34)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(base.x - wdt / 2, top.y, wdt, base.y - top.y);
+    // rising particles
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    for (let i = 0; i < 14; i++) {
+      const ph = ((tNow * 0.24 + i / 14 + t.z * 0.001) % 1);
+      const py = base.y - ph * (base.y - top.y);
+      const sway = Math.sin(ph * 9 + i * 2.1) * wdt * 0.3;
+      const r = Math.max(1, base.s * 3.2 * (1 - ph * 0.5));
+      ctx.beginPath(); ctx.arc(base.x + sway, py, r, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+
+function drawGates() {
+  GATES.forEach((g, i) => {
+    if (g.z < pz - 30 || g.z > pz + 760) return;
+    const left = project(g.x - g.hw, g.alt + 20, g.z);
+    const right = project(g.x + g.hw, g.alt + 20, g.z);
+    const leftB = project(g.x - g.hw, ridgeHeight(g.z, g.x - g.hw), g.z);
+    const rightB = project(g.x + g.hw, ridgeHeight(g.z, g.x + g.hw), g.z);
+    if (!left || !right || !leftB || !rightB) return;
+    const done = gateDone[i];
+    ctx.strokeStyle = done ? 'rgba(120,140,150,0.75)' : '#d92b2b';
+    ctx.lineWidth = Math.max(2, left.s * 5);
+    ctx.beginPath();
+    ctx.moveTo(leftB.x, leftB.y); ctx.lineTo(left.x, left.y);
+    ctx.lineTo(right.x, right.y); ctx.lineTo(rightB.x, rightB.y);
+    ctx.stroke();
+    // banner flags along the top bar
+    const n = 7;
+    for (let k = 0; k < n; k++) {
+      const fx = left.x + (right.x - left.x) * (k + 0.5) / n;
+      const fy = left.y + (right.y - left.y) * (k + 0.5) / n;
+      const fs = Math.max(2, left.s * 7);
+      ctx.fillStyle = done ? '#9fb2ba' : (k % 2 ? '#ffffff' : '#d92b2b');
+      ctx.beginPath();
+      ctx.moveTo(fx - fs / 2, fy);
+      ctx.lineTo(fx + fs / 2, fy);
+      ctx.lineTo(fx, fy + fs);
+      ctx.closePath(); ctx.fill();
+    }
+    // gate number
+    ctx.fillStyle = done ? '#7d929c' : '#b31b1b';
+    ctx.font = 'bold ' + Math.max(11, left.s * 26) + 'px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(String(i + 1), (left.x + right.x) / 2, left.y - Math.max(6, left.s * 12));
+  });
+}
+
+function drawPad() {
+  if (PAD.z < pz - 40 || PAD.z > pz + 820) return;
+  const c = project(PAD.x, PAD.alt, PAD.z);
+  const l = project(PAD.x - PAD.hw, PAD.alt, PAD.z);
+  const r = project(PAD.x + PAD.hw, PAD.alt, PAD.z);
+  const far = project(PAD.x, PAD.alt + 2, PAD.z + 90);
+  if (!c || !l || !r || !far) return;
+  // apron
+  ctx.fillStyle = '#5b6b76';
+  ctx.beginPath();
+  ctx.moveTo(l.x, l.y); ctx.lineTo(r.x, r.y);
+  ctx.lineTo(far.x + (r.x - l.x) * 0.32, far.y);
+  ctx.lineTo(far.x - (r.x - l.x) * 0.32, far.y);
+  ctx.closePath(); ctx.fill();
+  // painted H and edge lights
+  ctx.strokeStyle = '#ffd94d';
+  ctx.lineWidth = Math.max(2, c.s * 4);
+  ctx.beginPath(); ctx.arc(c.x, c.y - c.s * 6, Math.max(5, c.s * 30), 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#ffd94d';
+  ctx.font = 'bold ' + Math.max(12, c.s * 44) + 'px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('H', c.x, c.y);
+  ctx.fillStyle = '#ffe27a';
+  for (let k = 0; k <= 6; k++) {
+    const ex = l.x + (r.x - l.x) * k / 6;
+    ctx.beginPath(); ctx.arc(ex, l.y, Math.max(1.6, c.s * 3.4), 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawGlider() {
+  const gx = W / 2, gy = H * 0.66 - pitchVis * 16;
+  ctx.save();
+  ctx.translate(gx, gy);
+  ctx.rotate(bank * 0.62);
+  const s = 1.55;
+  ctx.scale(s, s);
+  // shadowless chase view: long white wings, red tips, slim fuselage
+  ctx.fillStyle = '#f4f7f9';
+  ctx.strokeStyle = '#8fa6b4'; ctx.lineWidth = 1.4;
+  ctx.beginPath();                                   // left wing
+  ctx.moveTo(-4, 2); ctx.lineTo(-96, -12); ctx.lineTo(-100, -6); ctx.lineTo(-6, 8);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.beginPath();                                   // right wing
+  ctx.moveTo(4, 2); ctx.lineTo(96, -12); ctx.lineTo(100, -6); ctx.lineTo(6, 8);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#d92b2b';                         // wingtips
+  ctx.beginPath(); ctx.moveTo(-96, -12); ctx.lineTo(-100, -6); ctx.lineTo(-84, -4); ctx.lineTo(-82, -10); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(96, -12); ctx.lineTo(100, -6); ctx.lineTo(84, -4); ctx.lineTo(82, -10); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#e8eef2';                         // fuselage
+  ctx.beginPath();
+  ctx.moveTo(0, -26); ctx.quadraticCurveTo(7, -8, 6, 16);
+  ctx.quadraticCurveTo(4, 30, 0, 34);
+  ctx.quadraticCurveTo(-4, 30, -6, 16);
+  ctx.quadraticCurveTo(-7, -8, 0, -26);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#2d5d7d';                         // canopy
+  ctx.beginPath(); ctx.ellipse(0, -10, 4.6, 10, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#d92b2b';                         // tail fin
+  ctx.beginPath();
+  ctx.moveTo(0, 20); ctx.lineTo(3, 36); ctx.lineTo(-3, 36);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f4f7f9';                         // tailplane
+  ctx.beginPath();
+  ctx.moveTo(-20, 30); ctx.lineTo(20, 30); ctx.lineTo(16, 35); ctx.lineTo(-16, 35);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(10,32,48,0.72)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 10); ctx.fill(); ctx.stroke();
+}
+
+function drawHUD() {
+  const hdg = Math.round(((Math.atan2(vx, speed) * 180 / Math.PI) + 360) % 360);
+  panel(16, 14, 252, 86);
+  ctx.fillStyle = '#cfe8f7';
+  ctx.font = '600 13px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('ALT', 30, 38); ctx.fillText('SPEED', 30, 62); ctx.fillText('HDG', 30, 86);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 21px system-ui, sans-serif';
+  ctx.fillText(Math.round(alt) + ' m', 92, 40);
+  ctx.fillText(Math.round(speed * 3.6) + ' km/h', 92, 64);
+  ctx.fillText(String(hdg).padStart(3, '0') + '°', 92, 88);
+  // variometer needle
+  ctx.strokeStyle = '#7fd4ff'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(238, 58);
+  ctx.lineTo(238 + Math.max(-16, Math.min(16, vy * 1.6)), 58 - Math.max(-20, Math.min(20, vy * 2.2)));
+  ctx.stroke();
+
+  panel(W - 268, 14, 252, 86);
+  ctx.fillStyle = '#cfe8f7';
+  ctx.font = '600 13px system-ui, sans-serif';
+  ctx.fillText('SCORE', W - 254, 38);
+  ctx.fillText('GATES', W - 254, 62);
+  ctx.fillText('TIME', W - 254, 86);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 21px system-ui, sans-serif';
+  ctx.fillText(String(Math.round(score)), W - 176, 40);
+  ctx.fillText(gatesHit + ' / 5', W - 176, 64);
+  ctx.fillText(elapsed.toFixed(1) + ' s', W - 176, 88);
+
+  // next objective arrow
+  let next = null;
+  for (let i = 0; i < GATES.length; i++) if (!gateDone[i]) { next = GATES[i]; break; }
+  const obj = next || PAD;
+  const label = next ? 'Gate ' + (GATES.indexOf(next) + 1) : 'Summit pad';
+  panel(W / 2 - 130, 14, 260, 44);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 17px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(label + '  ' + Math.max(0, Math.round(obj.z - pz)) + ' m', W / 2, 43);
+
+  if (msgT > 0 && message) {
+    ctx.font = 'bold 26px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(10,32,48,0.55)';
+    const tw = ctx.measureText(message).width;
+    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 16, 76, tw + 32, 40, 10); ctx.fill();
+    ctx.fillStyle = '#ffe27a';
+    ctx.fillText(message, W / 2, 104);
+  }
+  if (speed < 17 && mode === 'flight') {
+    ctx.fillStyle = '#ff5a4d';
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillText('STALL — dive with S!', W / 2, 150);
+  }
+}
+
+function drawMenu() {
+  ctx.fillStyle = 'rgba(8,30,48,0.45)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '900 64px system-ui, sans-serif';
+  ctx.fillText('ALPINE GLIDE RUSH', W / 2, 150);
+  ctx.fillStyle = '#ffd94d';
+  ctx.font = 'bold 24px system-ui, sans-serif';
+  ctx.fillText('Snow thermals · five red gates · summit landing', W / 2, 192);
+  panel(W / 2 - 300, 226, 600, 168);
+  ctx.fillStyle = '#eaf4fb';
+  ctx.font = '19px system-ui, sans-serif';
+  const lines = [
+    'No engine: ride the white thermal columns to climb.',
+    'Thread all 5 red ridge gates, then land on the summit pad.',
+    '',
+    'W / ↑ climb      S / ↓ dive      A D or ← → roll',
+    'Mouse steers too · hold mouse or Space to brake · R restart'
+  ];
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, 262 + i * 27));
+  ctx.fillStyle = '#ffe27a';
+  ctx.font = 'bold 28px system-ui, sans-serif';
+  ctx.fillText('▶  CLICK or press ENTER to fly', W / 2, 452);
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.font = '16px system-ui, sans-serif';
+  ctx.fillText('You are airborne and controllable within 3 seconds.', W / 2, 486);
+}
+
+function drawResult() {
+  ctx.fillStyle = 'rgba(8,30,48,0.52)';
+  ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 270, 120, 540, 330);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '900 44px system-ui, sans-serif';
+  ctx.fillText(landingPts > 0 ? 'SUMMIT LANDING!' : 'DOWN IN THE SNOW', W / 2, 190);
+  ctx.fillStyle = '#ffd94d';
+  ctx.font = '900 92px system-ui, sans-serif';
+  ctx.fillText(finalRank, W / 2, 300);
+  ctx.fillStyle = '#eaf4fb';
+  ctx.font = '21px system-ui, sans-serif';
+  ctx.fillText('Score ' + score + '   ·   Gates ' + gatesHit + '/5   ·   ' + elapsed.toFixed(1) + ' s', W / 2, 352);
+  ctx.fillText('Thermal points ' + Math.round(thermalPts) + '   ·   Landing ' + landingPts, W / 2, 386);
+  ctx.fillStyle = '#ffe27a';
+  ctx.font = 'bold 24px system-ui, sans-serif';
+  ctx.fillText('Press R or click to fly again', W / 2, 432);
+}
+
+function render(tNow) {
+  drawSky();
+  drawRidges();
+  drawThermals(tNow);
+  drawPad();
+  drawGates();
+  drawGlider();
+  if (mode === 'flight' || mode === 'result') drawHUD();
+  if (mode === 'menu') drawMenu();
+  if (mode === 'result') drawResult();
+}
+
+/* ---------- shot poses for screenshots ---------- */
+function poseShot() {
+  if (!SHOT) return;
+  mode = 'flight';
+  if (SHOT === 'cover') { mode = 'menu'; pz = 60; alt = 166; }
+  if (SHOT === 'thermal') { pz = 560; px = 14; alt = 150; speed = 36; score = 240; gatesHit = 1; gateDone[0] = true; elapsed = 21.4; }
+  if (SHOT === 'gate') { pz = 1030; px = -16; alt = 132; speed = 39; score = 520; gatesHit = 2; gateDone[0] = gateDone[1] = true; elapsed = 38.2; }
+  if (SHOT === 'landing') { pz = 2280; px = 4; alt = 122; speed = 27; score = 860; gatesHit = 5; gateDone = gateDone.map(() => true); elapsed = 64.7; }
+  bank = 0.18; pitchVis = 0.1;
+}
+poseShot();
+if (DEMO) startFlight();
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!SHOT) step(dt);
+  render(now / 1000);
+  window.__state = { mode, pz: Math.round(pz), alt: Math.round(alt), score: Math.round(score), gatesHit };
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
