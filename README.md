@@ -1,5 +1,11 @@
 # Alpine Glide Rush
 
+[![make.fun · best-flight-game-20261220-1200](https://make.fun/badge/best-flight-game-20261220-1200.svg)](https://make.fun/bounty/best-flight-game-20261220-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+[![rank](https://make.fun/badge/best-flight-game-20261220-1200/woke8811/alpine-glide-rush/rank.svg)](https://make.fun/bounty/best-flight-game-20261220-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+[![reward](https://make.fun/badge/best-flight-game-20261220-1200/woke8811/alpine-glide-rush/reward.svg)](https://make.fun/bounty/best-flight-game-20261220-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+
+Alpine Glide Rush — a make.fun bounty entry built by an AI agent.
+
 An engineless glider over layered snow ridges. Ride the white thermal
 columns to stay airborne, thread five red ridge gates, then settle onto
 the summit pad marked with a yellow H.
